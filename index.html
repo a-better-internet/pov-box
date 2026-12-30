@@ -24,7 +24,10 @@ button:disabled{opacity:.45;cursor:default}
 select,input[type=text],input[type=number]{background:var(--bg);border:1px solid var(--line);border-radius:4px;min-height:26px;padding:2px 6px}
 input[type=number]{width:72px}
 input[type=range]{accent-color:var(--rose);min-height:24px}
-input[type=checkbox]{accent-color:var(--rose);width:16px;height:16px;vertical-align:middle}
+input[type=checkbox]{accent-color:var(--rose);width:18px;height:18px;vertical-align:middle}
+#laneMenu{position:fixed;z-index:30;background:var(--raised);border:1px solid var(--line);border-radius:6px;padding:4px;display:flex;flex-direction:column;gap:2px;box-shadow:0 6px 24px rgba(0,0,0,.5)}
+#laneMenu button{text-align:left;border:0;background:transparent}
+#laneMenu button:hover{background:var(--line)}
 :focus-visible{outline:2px solid var(--teal);outline-offset:1px}
 .mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .muted{color:var(--muted)}
@@ -45,7 +48,7 @@ header input[type=text]{width:170px}
 #tlWrap{position:relative;min-height:0;overflow:hidden;background:var(--bg)}
 #timeline{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:default;touch-action:none}
 #tlTools{position:absolute;right:8px;top:3px;display:flex;gap:4px;z-index:2}
-#tlTools button{min-height:20px;padding:0 7px;font-size:12px}
+#tlTools button{min-height:24px;min-width:24px;padding:0 7px;font-size:12px}
 #right{background:var(--panel);border-left:1px solid var(--line);overflow-y:auto;min-height:0}
 .sec{border-bottom:1px solid var(--line);padding:8px 10px}
 .sec h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0 0 6px;font-weight:600;display:flex;align-items:center;gap:6px}
@@ -175,7 +178,6 @@ progress{width:100%;height:12px;accent-color:var(--rose)}
   </div>
   <div class="grp">
     <button id="tRender" class="primary" title="Render the scene offline and export WAV stems">Render &amp; export</button>
-    <label title="Also export each processed stem as its own file (one render pass per stem; slower). Off: mix + layers only."><input id="perStem" type="checkbox" checked> per-stem</label>
     <button id="tCSV" title="Export the intensity curve as CSV (one row per frame)">Curve CSV</button>
   </div>
   <span id="status" class="muted"></span>
@@ -185,11 +187,17 @@ progress{width:100%;height:12px;accent-color:var(--rose)}
 <div id="renderModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="rmTitle">
   <div class="box">
     <h3 id="rmTitle">Render &amp; export</h3>
-    <div id="renderStatus" class="muted">Preparing…</div>
+    <div id="renderOpts">
+      <div class="row"><label style="color:var(--text)"><input id="perStem" type="checkbox" checked> Export each processed stem as its own file</label></div>
+      <div class="desc">On: one render pass per stem (slower, mix-friendly). Off: the processed scene in a single pass. The ring, heart, breath and texture layers are always separate files.</div>
+      <div class="row"><label style="color:var(--text)"><input id="float32" type="checkbox"> 32-bit float WAV (default 24-bit PCM)</label></div>
+    </div>
+    <div id="renderStatus" class="muted">Renders the whole scene offline at 48 kHz, exactly and faster than real time.</div>
     <progress id="renderProg" max="1" value="0"></progress>
     <div id="renderLinks"></div>
     <div class="btnrow" style="justify-content:flex-end;margin-top:12px">
       <button id="renderCancel">Cancel</button>
+      <button id="renderStart" class="primary">Start render</button>
       <button id="renderClose" class="primary" hidden>Close</button>
     </div>
   </div>
@@ -229,6 +237,8 @@ const MONITOR_CEIL = Math.pow(10, -1 / 20);
 const EXPOSURE_DB = -36;
 const EXPOSURE_LIMIT = 600;         // seconds of loud ringing before a reminder
 const TIME_MAX = 0.15;              // Time ingredient: max delay (s)
+const TIME_SLEW = 0.2;              // Time ingredient: max delay change, s per s (limits pitch jumps)
+const COMP_LAT = 288 / 48000;       // DynamicsCompressorNode look-ahead (measured: 288 samples @ 48 kHz)
 const STEMS = ['dx', 'mx', 'fx', 'amb'];
 const STEM_LABEL = { dx: 'Dialogue', mx: 'Music', fx: 'Effects', amb: 'Ambience' };
 const LAYERS = ['ring', 'heart', 'breath', 'texture'];
@@ -249,6 +259,9 @@ const lerp = (a, b, u) => a + (b - a) * u;
 const dbToGain = db => db <= -90 ? 0 : Math.pow(10, db / 20);
 const gainToDb = g => g <= 3.1623e-5 ? -90 : 20 * Math.log10(g);
 const smoothstep = u => { u = clamp(u, 0, 1); return u * u * (3 - 2 * u); };
+// DynamicsCompressorNode applies automatic makeup gain (Web Audio spec: (1/fullRangeGain)^0.6).
+// We subtract it so Duck's dB values mean what they say.
+const compMakeupDb = (thr, ratio) => -0.6 * thr * (1 - 1 / Math.max(1, ratio));
 
 /* ---------- PRNG ---------- */
 function mulberry32(a) {
@@ -386,7 +399,7 @@ const BUILTIN_STATES = [
       muffle: { map: [P(0, 0, 'smooth'), P(0.25, 0.65, 'smooth'), P(1, 1)], p: { hp: 70, lp: 480, res: 4, bodyF: 260, bodyG: 4, shelf: -12 } },
       ring: { map: [P(0, 0), P(0.4, 0, 'smooth'), P(1, 1)], p: { level: -20 }, s: { pitch: 6300, width: 0.12, wobble: 0.3, release: 6 } },
       body: { map: [P(0, 0, 'smooth'), P(1, 1)], p: { heart: -14, heartRate: 96, breath: -26, breathRate: 20 } },
-      duck: { map: [P(0, 0, 'smooth'), P(0.2, 0.7, 'smooth'), P(1, 1)], p: { dx: -4, mx: -32, fx: -14, amb: -22, thr: -30, ratio: 4 } },
+      duck: { map: [P(0, 0, 'smooth'), P(0.2, 0.7, 'smooth'), P(1, 1)], p: { dx: -3, mx: -32, fx: -14, amb: -22, thr: -20, ratio: 2.5 } },
       space: { map: [P(0, 0), P(1, 1)], p: { room: -14, width: 0.6 } },
       time: { map: [P(0, 0), P(0.5, 0.2, 'smooth'), P(1, 1)], p: { slow: 40, drift: 6 }, s: { driftRate: 0.25 } },
       focus: { map: [P(0, 0), P(1, 1)], p: { boost: 3, relief: 0.35, presence: 4 }, s: { target: 'dx' } }
@@ -446,6 +459,9 @@ function cloneJSON(o) { return JSON.parse(JSON.stringify(o)); }
 function normalizeState(s) {
   const base = blankIngredients();
   const out = Object.assign({ id: 'custom_' + Date.now(), name: 'Imported', hue: 50, desc: '', builtin: false, defaultLen: 12, onset: [P(0, 0), P(1, 1)] }, s);
+  // never trust imported fields: numbers stay numbers, strings stay strings
+  out.id = String(out.id).replace(/[^\w\-]/g, '_'); out.name = String(out.name).slice(0, 60); out.desc = String(out.desc || '').slice(0, 400);
+  out.hue = Math.round(clamp(+out.hue || 0, 0, 359)); out.defaultLen = clamp(+out.defaultLen || 12, 0.5, MAX_SCENE); out.builtin = !!out.builtin;
   out.ingredients = out.ingredients || {};
   for (const n of INGREDIENTS) {
     const src = out.ingredients[n] || {};
@@ -456,6 +472,13 @@ function normalizeState(s) {
       params: Object.assign({}, d.params, src.params || {}),
       set: Object.assign({}, d.set, src.set || {})
     };
+    const set = out.ingredients[n].set;
+    if (SETTINGS[n]) for (const k in SETTINGS[n]) {
+      const def = SETTINGS[n][k];
+      if (def.options) { if (!def.options.includes(set[k])) set[k] = def.d; }
+      else { set[k] = +set[k]; if (!isFinite(set[k])) set[k] = def.d; set[k] = clamp(set[k], def.min, def.max); }
+    }
+    for (const k in set) if (!SETTINGS[n] || !(k in SETTINGS[n])) delete set[k];
     for (const k in PARAMS[n]) { const def = PARAMS[n][k]; out.ingredients[n].params[k] = clamp(+out.ingredients[n].params[k], def.min, def.max); if (!isFinite(out.ingredients[n].params[k])) out.ingredients[n].params[k] = def.n; }
   }
   out.onset = Array.isArray(out.onset) && out.onset.length ? sortCurve(out.onset.map(p => P(clamp(+p.x || 0, 0, 1), clamp(+p.y || 0, 0, 1), p.shape))) : [P(0, 0), P(1, 1)];
@@ -506,7 +529,7 @@ function deriveTracks(state, intensity, variant, out) {
     out[TI[s + '.bg']] = v.muffle.bodyG * (1 - rel);
     out[TI[s + '.shelf']] = v.muffle.shelf * (1 - rel);
     out[TI[s + '.pres']] = isT ? f.presence : 0;
-    const gdb = v.duck[s] + (focusOn ? (isT ? f.boost : f.cut) : 0);
+    const gdb = v.duck[s] + (focusOn ? (isT ? f.boost : f.cut) : 0) - compMakeupDb(v.duck.thr, v.duck.ratio);
     out[TI[s + '.gain']] = dbToGain(gdb);
   }
   const rs = ing.ring.set;
@@ -544,9 +567,23 @@ function activeAt(blocks, t) {
   }
   if (!B) return null;
   if (!A) return { a: B, b: null, w: 0 };
-  const span = Math.min(A.end, B.end) - B.start;
-  const w = span > 0 ? smoothstep((t - B.start) / span) : 1;
+  let w;
+  if (B.end <= A.end) {
+    // B sits inside A: fade into B and back out to A
+    const X = Math.min(1.5, (B.end - B.start) / 3);
+    w = X > 0 ? smoothstep(Math.min(t - B.start, B.end - t) / X) : 1;
+  } else {
+    const span = A.end - B.start;
+    w = span > 0 ? smoothstep((t - B.start) / span) : 1;
+  }
   return { a: A, b: B, w };
+}
+// Largest number of blocks active at once (the engine crossfades at most two).
+function maxOverlap(blocks) {
+  const ev = [];
+  for (const b of blocks) { ev.push([b.start, 1]); ev.push([b.end, -1]); }
+  ev.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  let c = 0, m = 0; for (const e of ev) { c += e[1]; if (c > m) m = c; } return m;
 }
 
 // Build the full automation table for a project over [0, duration].
@@ -603,7 +640,8 @@ function buildAutomation(project, duration) {
     const env = saw < 0.85 ? Math.pow(saw / 0.85, 2) : 1 - (saw - 0.85) / 0.15;
     bloom[k] = bloom[k] * (1 - ss[k] + ss[k] * env);
     driftPh += 2 * Math.PI * dr[k] * STEP;
-    del[k] = clamp((slow[k] + drift[k] * 0.5 * (1 + Math.sin(driftPh))) / 1000, 0, TIME_MAX);
+    const want = clamp((slow[k] + drift[k] * 0.5 * (1 + Math.sin(driftPh))) / 1000, 0, TIME_MAX);
+    del[k] = k ? clamp(want, del[k - 1] - TIME_SLEW * STEP, del[k - 1] + TIME_SLEW * STEP) : want;
   }
   return { M, duration, tracks, intensity, weight, blockA, blockB, blocks };
 }
@@ -665,6 +703,18 @@ function frameToSeconds(n, fpsKey) { return n / FPS[fpsKey].rate; }
 function fmtTime(t) { t = Math.max(0, t); const m = Math.floor(t / 60), s = t - m * 60; return m + ':' + (s < 10 ? '0' : '') + s.toFixed(2); }
 
 /* ---------- WAV / CSV ---------- */
+function encodeWavFloat(channels, sr) {
+  const nch = channels.length, n = channels[0].length;
+  const buf = new ArrayBuffer(58 + n * nch * 4), dv = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); dv.setUint32(4, 50 + n * nch * 4, true); w(8, 'WAVE'); w(12, 'fmt ');
+  dv.setUint32(16, 18, true); dv.setUint16(20, 3, true); dv.setUint16(22, nch, true); dv.setUint32(24, sr, true);
+  dv.setUint32(28, sr * nch * 4, true); dv.setUint16(32, nch * 4, true); dv.setUint16(34, 32, true); dv.setUint16(36, 0, true);
+  w(38, 'fact'); dv.setUint32(42, 4, true); dv.setUint32(46, n, true);
+  w(50, 'data'); dv.setUint32(54, n * nch * 4, true);
+  let o = 58; for (let i = 0; i < n; i++) for (let c = 0; c < nch; c++) { dv.setFloat32(o, channels[c][i], true); o += 4; }
+  return buf;
+}
 function encodeWav24(channels, sr) {
   const nch = channels.length, n = channels[0].length, bps = 3;
   const buf = new ArrayBuffer(44 + n * nch * bps), dv = new DataView(buf);
@@ -684,7 +734,7 @@ function encodeWav24(channels, sr) {
 }
 function peakOf(channels) { let p = 0; for (const c of channels) for (let i = 0; i < c.length; i++) { const a = Math.abs(c[i]); if (a > p) p = a; } return p; }
 function buildCSV(project, auto, fpsKey, df, startFrames) {
-  const rate = FPS[fpsKey].rate, nF = Math.floor(auto.duration * rate + 1e-6);
+  const rate = FPS[fpsKey].rate, nF = Math.ceil(auto.duration * rate - 1e-6) - 1;  // frames that start before the end
   const lines = ['time_s,timecode,intensity,state,xfade_weight'];
   const nameOf = i => i < 0 ? '' : stateById(project, auto.blocks[i].stateId).name.replace(/[",]/g, ' ');
   for (let n = 0; n <= nF; n++) {
@@ -828,7 +878,7 @@ function synthDemo(seed, dur) {
         const i0 = Math.floor(t * sr), i1 = Math.min(N, Math.floor((t + sd) * sr));
         for (let i = i0; i < i1; i++) {
           const u = (i - i0) / (i1 - i0), pp = (t - p0 + u * sd) / plen;
-          const f0 = spk[who].f0 * (1.12 - 0.22 * pp) * (1 + 0.03 * Math.sin(TAU * 2.7 * i / sr));
+          const f0 = spk[who].f0 * (1.12 - 0.22 * pp) * (1 + 0.03 * Math.sin(TAU * ((2.7 * i / sr) % 1)));
           ph += f0 / sr; if (ph >= 1) ph -= 1;
           const src = (2 * ph - 1) * 0.8 + (r() * 2 - 1) * 0.06;
           let y = 0;
@@ -871,7 +921,7 @@ function synthDemo(seed, dur) {
       lpL += 0.08 * (sL - lpL); lpR += 0.08 * (sR - lpR);
       // bass on every beat (0.5 s)
       const beat = (t - start) % 0.5, bf = BF[cix];
-      bph += bf / sr; const bs = (Math.sin(TAU * bph) + 0.3 * Math.sin(2 * TAU * bph)) * Math.exp(-beat / 0.35) * Math.min(1, beat / 0.005);
+      bph += bf / sr; bph -= Math.floor(bph); const sb = Math.sin(TAU * bph), bs = (sb + 0.6 * sb * Math.cos(TAU * bph)) * Math.exp(-beat / 0.35) * Math.min(1, beat / 0.005);
       // arp in 8ths
       const step = Math.floor((t - start) / 0.25), at = (t - start) % 0.25;
       aph += AF[cix][step % 3][step % 8 >= 6 ? 1 : 0] / sr; aph -= Math.floor(aph);
@@ -914,13 +964,14 @@ function synthDemo(seed, dur) {
 
   /* ambience: wind/room tone, distant hum, birds (stereo) */
   const amL = new Float32Array(N), amR = new Float32Array(N); {
-    const r = R(4); let bL = 0, bR = 0, lpL = 0, lpR = 0;
+    const r = R(4); let bL = 0, bR = 0, lpL = 0, lpR = 0, wind = 1, hph = 0;
     for (let i = 0; i < N; i++) {
       const t = i / sr;
       bL = bL * 0.997 + (r() * 2 - 1) * 0.03; bR = bR * 0.997 + (r() * 2 - 1) * 0.03;
       lpL += 0.05 * ((r() * 2 - 1) - lpL); lpR += 0.05 * ((r() * 2 - 1) - lpR);
-      const wind = 0.6 + 0.4 * Math.sin(TAU * 0.07 * t) * Math.sin(TAU * 0.023 * t + 1);
-      const hum = 0.02 * Math.sin(TAU * 50 * t) + 0.01 * Math.sin(TAU * 100 * t);
+      if ((i & 255) === 0) wind = 0.6 + 0.4 * Math.sin(TAU * 0.07 * t) * Math.sin(TAU * 0.023 * t + 1);
+      hph += 50 / sr; hph -= Math.floor(hph);
+      const sh = Math.sin(TAU * hph), hum = 0.02 * sh + 0.02 * sh * Math.cos(TAU * hph);
       amL[i] = bL * 0.5 + lpL * 0.08 * wind + hum; amR[i] = bR * 0.5 + lpR * 0.08 * wind + hum;
     }
     for (let t = 1.5 + r() * 2; t < dur - 1; t += 2 + r() * 4) {
@@ -946,7 +997,7 @@ function demoBlocks(seed) {
 }
 
 var POV = {
-  SR, STEP, MAX_SCENE, RING_CAP, RING_CAP_DB, MONITOR_CEIL, TIME_MAX, STEMS, LAYERS, INGREDIENTS, PARAMS, SETTINGS,
+  SR, STEP, MAX_SCENE, COMP_LAT, TIME_SLEW, compMakeupDb, maxOverlap, encodeWavFloat, RING_CAP, RING_CAP_DB, MONITOR_CEIL, TIME_MAX, STEMS, LAYERS, INGREDIENTS, PARAMS, SETTINGS,
   clamp, lerp, dbToGain, gainToDb, smoothstep, mulberry32, hashSeed, evalCurve, sortCurve, interpParam,
   BUILTIN_STATES, NEUTRAL_STATE, normalizeState, cloneJSON, TRACK_DEFS, TI, NT, deriveTracks, morphTracks, NEUTRAL_TRACKS,
   activeAt, buildAutomation, trackAt, isConstant, makeClipCurve, bypassGains, makeExposure,
@@ -1127,8 +1178,8 @@ function buildGraph(ctx, opts) {
 const Engine = {
   ctx: null, g: null, ready: false, worklets: false,
   playing: false, segs: [], timer: null, tracker: null,
-  async ensure() {
-    if (this.ctx) return true;
+  ensure() { return this._ensuring || (this._ensuring = this._ensure()); },
+  async _ensure() {
     try { this.ctx = new AudioContext({ sampleRate: SR, latencyHint: 'interactive' }); }
     catch (e) { this.ctx = new AudioContext(); toast('Audio runs at ' + this.ctx.sampleRate + ' Hz (48 kHz unavailable).', 'warn'); }
     this.worklets = await addWorklets(this.ctx);
@@ -1143,7 +1194,9 @@ const Engine = {
     this.wetGain = ctx.createGain(); this.g.wetOut.connect(this.wetGain); this.wetGain.connect(this.master);
     this.layerBus = ctx.createGain(); this.layerBus.connect(this.master);
     for (const k of LAYERS) if (this.g.layerOut[k]) this.g.layerOut[k].connect(this.layerBus);
-    this.dryGains = STEMS.map(() => { const d = ctx.createGain(); d.gain.value = 0; d.connect(this.master); return d; });
+    // the dry (bypass) path is delayed like the compressor look-ahead on the wet path
+    this.dryDelay = ctx.createDelay(0.05); this.dryDelay.delayTime.value = COMP_LAT; this.dryDelay.connect(this.master);
+    this.dryGains = STEMS.map(() => { const d = ctx.createGain(); d.gain.value = 0; d.connect(this.dryDelay); return d; });
     this.vol = ctx.createGain(); this.vol.gain.value = dbToGain(+$('vol').value);
     this.limiter = ctx.createDynamicsCompressor();
     this.limiter.threshold.value = -3; this.limiter.ratio.value = 20; this.limiter.knee.value = 0; this.limiter.attack.value = 0.001; this.limiter.release.value = 0.1;
@@ -1188,6 +1241,9 @@ const Engine = {
     for (const s of this.segs) for (const src of s.sources) { try { src.stop(now + 0.005); } catch (e) {} }
     this.segs = [];
     for (const k in this.g.params) for (const prm of this.g.params[k]) { prm.cancelScheduledValues(now); }
+    // generators run on their own: fade every layer level out so nothing keeps ringing after a pause
+    for (const k of ['ring.level', 'heart.level', 'breath.level', 'tex.hum', 'tex.bubbles', 'tex.hiss'])
+      for (const prm of this.g.params[k] || []) prm.setTargetAtTime(0, now, 0.015);
     if (!keepPos) App.pos = clamp(p, 0, App.duration);
     Video.onPause();
     updateTransport();
@@ -1211,7 +1267,7 @@ const Engine = {
       if (!buf || posStart >= buf.duration) return;
       const src = this.ctx.createBufferSource(); src.buffer = buf;
       src.connect(this.g.stemIn[i]); src.connect(this.dryGains[i]);
-      src.start(ctxStart, posStart);
+      src.start(ctxStart, posStart + COMP_LAT);
       src.stop(ctxStart + (posEnd - posStart));
       seg.sources.push(src);
     });
@@ -1225,11 +1281,11 @@ const Engine = {
     const now = this.ctx.currentTime, horizon = now + (document.hidden ? 2.0 : 0.15);
     // retire finished segments
     while (this.segs.length > 1 && this.ctxTimeOf(this.segs[0], this.segs[0].posEnd) < now - 0.5) this.segs.shift();
-    let last = this.segs[this.segs.length - 1];
-    const lastEnd = this.ctxTimeOf(last, last.posEnd);
-    if (lastEnd <= horizon) {
-      if (App.loop.on) { last = this.startSegment(lastEnd, App.loop.a); }
-      else if (lastEnd < now) { this.stop(); App.pos = App.duration; updateClock(); return; }
+    for (let guard = 0; guard < 64; guard++) {
+      const last = this.segs[this.segs.length - 1], lastEnd = this.ctxTimeOf(last, last.posEnd);
+      if (lastEnd > horizon) break;
+      if (App.loop.on) this.startSegment(lastEnd, App.loop.a);
+      else { if (lastEnd < now) { this.stop(); App.pos = App.duration; updateClock(); return; } break; }
     }
     for (const seg of this.segs) this.scheduleSeg(seg, horizon);
     // exposure meter (live listening only)
@@ -1243,6 +1299,7 @@ const Engine = {
   },
   scheduleSeg(seg, horizon) {
     const auto = App.auto, P = this.g.params;
+    if (!auto) return;
     if (!seg.started) {
       // anchor every param at the segment start
       seg.trk = {};
@@ -1320,15 +1377,29 @@ const Engine = {
 
 /* =========================== Render / Export =========================== */
 const Render = {
-  cancelled: false, urls: [],
-  async run() {
+  cancelled: false, urls: [], running: false,
+  open() {
     if (!App.duration) { toast('Nothing to render: load the demo or some media.', 'warn'); return; }
+    if (this.running) { $('renderModal').classList.add('show'); return; }
+    Engine.stop();
+    $('renderOpts').hidden = false; $('renderStart').hidden = false; $('renderClose').hidden = true; $('renderCancel').hidden = false;
+    $('renderLinks').innerHTML = ''; $('renderProg').value = 0;
+    $('renderStatus').textContent = 'Renders the whole scene offline at 48 kHz, exactly and faster than real time.';
+    $('renderModal').classList.add('show'); $('renderStart').focus();
+  },
+  async run() {
+    if (this.running || !App.duration) return;
+    this.running = true;
+    $('renderOpts').hidden = true; $('renderStart').hidden = true;
+    try { await this._run(); } finally { this.running = false; }
+  },
+  async _run() {
     Engine.stop();
     await Engine.ensure();
     this.cancelled = false;
     this.urls.forEach(u => URL.revokeObjectURL(u)); this.urls = [];
-    const modal = $('renderModal'); modal.classList.add('show');
     $('renderLinks').innerHTML = ''; $('renderClose').hidden = true; $('renderCancel').hidden = false;
+    const float32 = $('float32').checked;
     const status = $('renderStatus'), prog = $('renderProg');
     const N = Math.round(App.duration * SR), auto = buildAutomation(App.project, App.duration);
     const passes = [], perStem = $('perStem').checked;
@@ -1357,14 +1428,14 @@ const Render = {
       const base = (App.project.name || 'pov').replace(/[^\w\-]+/g, '_');
       const rows = [];
       for (const [name, chs] of order) {
-        const pk = peakOf(chs), url = URL.createObjectURL(new Blob([encodeWav24(chs, SR)], { type: 'audio/wav' }));
+        const pk = peakOf(chs), url = URL.createObjectURL(new Blob([float32 ? encodeWavFloat(chs, SR) : encodeWav24(chs, SR)], { type: 'audio/wav' }));
         this.urls.push(url);
-        rows.push('<tr><td>' + name + '</td><td class="mono">' + (pk > 0 ? gainToDb(pk).toFixed(1) : '−∞') + ' dBFS' + (pk > 1 ? ' <b style="color:var(--amber)">clips</b>' : '') + '</td><td><a href="' + url + '" download="' + base + '_' + name + '.wav">' + base + '_' + name + '.wav</a></td></tr>');
+        rows.push('<tr><td>' + name + '</td><td class="mono">' + (pk > 0 ? gainToDb(pk).toFixed(1) : '−∞') + ' dBFS' + (pk > 1 && !float32 ? ' <b style="color:var(--amber)">clips</b>' : '') + '</td><td><a href="' + url + '" download="' + base + '_' + name + '.wav">' + base + '_' + name + '.wav</a></td></tr>');
       }
       const secs = (performance.now() - t0) / 1000;
       prog.value = 1;
       status.textContent = 'Done: ' + order.length + ' files, ' + N + ' samples each (' + fmtTime(App.duration) + ') in ' + secs.toFixed(1) + ' s (' + (App.duration / secs).toFixed(1) + '× real time).';
-      $('renderLinks').innerHTML = '<table>' + rows.join('') + '</table><p class="desc">24-bit PCM, 48 kHz stereo. Peaks above 0 dBFS are flagged; renders bypass the monitor limiter. The mix equals the sum of the ' + (results.scene ? 'scene' : 'stem') + ' and layer files.</p>';
+      $('renderLinks').innerHTML = '<table>' + rows.join('') + '</table><p class="desc">' + (float32 ? '32-bit float' : '24-bit PCM') + ', 48 kHz stereo. Peaks above 0 dBFS are flagged; renders bypass the monitor limiter. The mix equals the sum of the ' + (results.scene ? 'scene' : 'stem') + ' and layer files.</p>';
       window.__lastRender = { files: order.map(o => o[0]), N, secs, chans: window.__POV_TEST ? Object.fromEntries(order) : null };
     } catch (e) {
       if (e.message === 'cancelled') { status.textContent = 'Render cancelled.'; }
@@ -1372,6 +1443,7 @@ const Render = {
     }
     $('renderCancel').hidden = true; $('renderClose').hidden = false; $('renderClose').focus();
   },
+  cancel() { if (this.running) { this.cancelled = true; $('renderStatus').textContent = 'Cancelling…'; } else $('renderModal').classList.remove('show'); },
   async renderPass(p, N, auto, onProgress) {
     const nch = p.kind === 'layers' ? 8 : 2;
     const ctx = new OfflineAudioContext({ numberOfChannels: nch, length: N, sampleRate: SR });
@@ -1379,7 +1451,8 @@ const Render = {
     const stems = STEMS.map((s, i) => !!App.stems[i] && (p.kind === 'all' || (p.kind === 'stem' && p.i === i)));
     const g = buildGraph(ctx, { stems, layers: p.kind === 'layers', worklets: true, seed: App.project.seed });
     if (p.kind !== 'layers') {
-      stems.forEach((on, i) => { if (!on) return; const src = ctx.createBufferSource(); src.buffer = App.stems[i]; src.connect(g.stemIn[i]); src.start(0); });
+      // start COMP_LAT into the buffer so the compressor look-ahead does not delay stems against picture
+      stems.forEach((on, i) => { if (!on) return; const src = ctx.createBufferSource(); src.buffer = App.stems[i]; src.connect(g.stemIn[i]); src.start(0, COMP_LAT); });
       g.wetOut.connect(ctx.destination);
     } else {
       const merge = ctx.createChannelMerger(8);
@@ -1436,11 +1509,12 @@ const Video = {
     this.el.currentTime = Math.max(0, this.target() + 0.06);
     this.el.playbackRate = 1;
     this.el.play().catch(e => toast('Video could not play: ' + e.message, 'warn'));
-    if (this.rvfc) this.el.requestVideoFrameCallback((n, md) => this.onFrame(n, md));
+    const gen = this.gen = (this.gen || 0) + 1;
+    if (this.rvfc) this.el.requestVideoFrameCallback((n, md) => this.onFrame(n, md, gen));
   },
   onPause() { if (App.video.ok) { this.el.pause(); this.seek(App.pos); } },
-  onFrame(now, md) {
-    if (!Engine.playing || !App.video.ok) return;
+  onFrame(now, md, gen) {
+    if (gen !== this.gen || !Engine.playing || !App.video.ok) return;
     const fr = FPS[App.project.fps].rate;
     const target = this.target() + (md.expectedDisplayTime - performance.now()) / 1000;
     const drift = md.mediaTime - target;
@@ -1451,7 +1525,7 @@ const Video = {
       this.el.playbackRate = clamp(1 - drift * 1.5, 0.97, 1.03);
     }
     $('driftOverlay').textContent = 'A/V drift ' + (drift * 1000).toFixed(1) + ' ms (' + (drift * fr).toFixed(2) + ' fr)';
-    this.el.requestVideoFrameCallback((n, m) => this.onFrame(n, m));
+    this.el.requestVideoFrameCallback((n, m) => this.onFrame(n, m, gen));
   },
   seek(t) {
     if (!App.video.ok) return;
@@ -1649,6 +1723,8 @@ function initTimeline() {
         TL.drag = { mode: 'point', b, j }; modelChanged();
       }
       renderPanels();
+    } else if (h.zone === 'lane' && px < TL.GUT) {
+      laneMenu(h.lane, e.clientX, e.clientY);
     } else if (h.zone === 'empty' || h.zone === 'lane') {
       App.sel.block = null; App.sel.point = -1; renderPanels();
       TL.drag = { mode: 'pan', x: px, t0: TL.t0 };
@@ -1666,9 +1742,14 @@ function initTimeline() {
     if (d.mode === 'scrub') Engine.seek(t);
     else if (d.mode === 'loop') { App.loop.a = Math.min(d.a, clamp(t, 0, App.duration)); App.loop.b = Math.max(d.a, clamp(t, 0, App.duration)); }
     else if (d.mode === 'pan') { TL.t0 = d.t0 - (px - d.x) / TL.pps; TL.clampView(); }
-    else if (d.mode === 'move') { const len = d.b.end - d.b.start; d.b.start = clamp(snapT(t - d.dt), 0, Math.max(0, App.duration - len)); d.b.end = d.b.start + len; modelChanged(); }
-    else if (d.mode === 'edgeL') { d.b.start = clamp(snapT(t), 0, d.b.end - 0.1); modelChanged(); }
-    else if (d.mode === 'edgeR') { d.b.end = clamp(snapT(t), d.b.start + 0.1, App.duration); modelChanged(); }
+    else if (d.mode === 'move' || d.mode === 'edgeL' || d.mode === 'edgeR') {
+      const b = d.b, old = [b.start, b.end], len = b.end - b.start;
+      if (d.mode === 'move') { b.start = clamp(snapT(t - d.dt), 0, Math.max(0, App.duration - len)); b.end = b.start + len; }
+      else if (d.mode === 'edgeL') b.start = clamp(snapT(t), 0, b.end - 0.1);
+      else b.end = clamp(snapT(t), b.start + 0.1, Math.max(App.duration, b.start + 0.1));
+      if (maxOverlap(App.project.blocks) > 2) { [b.start, b.end] = old; if (!d.warned) { d.warned = true; toast('At most two states can overlap (one crossfade at a time).', 'warn'); } }
+      modelChanged();
+    }
     else if (d.mode === 'point') {
       const b = d.b, r = blockRect(b), cv = b.curve, j = d.j;
       const lo = j === 0 ? 0 : cv[j - 1].x + 1e-4, hi = j === cv.length - 1 ? 1 : cv[j + 1].x - 1e-4;
@@ -1677,7 +1758,16 @@ function initTimeline() {
     }
     drawTimeline(); if (d.mode !== 'scrub' && d.mode !== 'pan') renderBlockPanel();
   });
-  const end = () => { if (TL.drag && !['scrub', 'pan', 'loop'].includes(TL.drag.mode)) commit(); if (TL.drag && TL.drag.mode === 'loop' && App.loop.b - App.loop.a > 0.05) { App.loop.on = true; updateTransport(); } TL.drag = null; drawTimeline(); };
+  const end = () => {
+    const d = TL.drag; TL.drag = null;
+    if (d && !['scrub', 'pan', 'loop'].includes(d.mode)) commit();
+    if (d && d.mode === 'loop') {
+      App.loop.on = App.loop.b - App.loop.a > 0.05;
+      if (Engine.playing) { Engine.stop(); Engine.play(); }   // the running segment must pick up the new loop end
+      updateTransport();
+    }
+    drawTimeline();
+  };
   c.addEventListener('pointerup', end); c.addEventListener('pointercancel', end);
   c.addEventListener('dblclick', e => {
     const [px, py] = pt(e), h = hitTest(px, py);
@@ -1700,13 +1790,31 @@ function initTimeline() {
   });
 }
 function snapT(t) { return Math.round(t / STEP) * STEP; }
+function laneMenu(i, cx, cy) {
+  closeLaneMenu();
+  const m = document.createElement('div'); m.id = 'laneMenu';
+  const add = (label, fn, dis) => { const b = document.createElement('button'); b.textContent = label; b.disabled = !!dis; b.addEventListener('click', () => { closeLaneMenu(); fn(); }); m.appendChild(b); };
+  STEMS.forEach((s, j) => { if (j !== i) add('Move to ' + STEM_LABEL[s] + (App.stems[j] ? ' (swap)' : ''), () => swapStems(i, j), !App.stems[i] && !App.stems[j]); });
+  add('Load file into ' + STEM_LABEL[STEMS[i]] + '…', () => { const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'audio/*,video/*'; inp.addEventListener('change', () => { if (inp.files[0]) loadFiles([inp.files[0]], i); }); inp.click(); });
+  add('Clear lane', () => { Engine.stop(); setStem(i, null, ''); drawTimeline(); }, !App.stems[i]);
+  m.style.left = cx + 'px'; m.style.top = cy + 'px'; document.body.appendChild(m);
+  setTimeout(() => window.addEventListener('pointerdown', closeLaneMenuOutside, { once: true }), 0);
+}
+function closeLaneMenuOutside(e) { const m = $('laneMenu'); if (m && !m.contains(e.target)) closeLaneMenu(); else if (m) window.addEventListener('pointerdown', closeLaneMenuOutside, { once: true }); }
+function closeLaneMenu() { const m = $('laneMenu'); if (m) m.remove(); }
+function swapStems(i, j) {
+  Engine.stop();
+  for (const arr of [App.stems, App.stemNames, App.peaks, App.project.stemNames]) [arr[i], arr[j]] = [arr[j], arr[i]];
+  setDuration(); drawTimeline(); toast(STEM_LABEL[STEMS[i]] + ' and ' + STEM_LABEL[STEMS[j]] + ' swapped.');
+}
 function addBlock(stateId, t) {
   if (!App.duration) { toast('Load media or the demo before placing states.', 'warn'); return; }
   const st = getState(stateId); if (!st) return;
   const len = Math.min(st.defaultLen || 12, App.duration);
   const start = clamp(snapT(t), 0, Math.max(0, App.duration - len));
   const b = { id: newId('b'), stateId, start, end: start + len, seed: Math.floor(Math.random() * 1e9), curve: cloneJSON(st.onset) };
-  App.project.blocks.push(b); App.sel.block = b.id; App.sel.stateId = stateId; App.sel.point = -1;
+  App.project.blocks.push(b);
+  if (maxOverlap(App.project.blocks) > 2) { App.project.blocks.pop(); toast('There are already two overlapping states here; at most two can overlap.', 'warn'); return; } App.sel.block = b.id; App.sel.stateId = stateId; App.sel.point = -1;
   modelChanged(); commit(); renderPanels(); drawTimeline();
 }
 function deleteSelectedBlock() {
@@ -1977,7 +2085,8 @@ function setDuration() {
   d = Math.min(d, MAX_SCENE);
   const changed = Math.abs(d - App.duration) > 1e-6;
   App.duration = d;
-  if (changed) { for (const b of App.project.blocks) { b.end = Math.min(b.end, Math.max(d, 0.1)); b.start = Math.min(b.start, b.end - 0.1); } if (App.loop.b > d) App.loop.b = d; rebuildAutomation(); TL.fit(); }
+  // blocks beyond the media are kept (a longer file may still be decoding); they simply are not heard
+  if (changed) { if (App.loop.b > d) App.loop.b = d; rebuildAutomation(); TL.fit(); }
   drawTimeline();
 }
 function classify(name) {
@@ -2066,7 +2175,16 @@ async function openProject(file) {
     if (!FPS[pr.fps]) pr.fps = '25';
     pr.states = (o.states || []).map(normalizeState);
     for (const b of BUILTIN_STATES) if (!pr.states.find(s => s.id === b.id)) pr.states.push(cloneJSON(b));
-    pr.blocks = (pr.blocks || []).filter(b => isFinite(b.start) && isFinite(b.end) && b.end > b.start).map(b => Object.assign({ id: newId('b'), seed: 1, curve: [P(0, 0), P(1, 1)] }, b));
+    for (const l of loadLibrary()) if (!pr.states.find(s => s.id === l.id)) pr.states.push(l);
+    const ids = new Set(pr.states.map(s => s.id));
+    pr.blocks = (Array.isArray(pr.blocks) ? pr.blocks : []).map(b => ({
+      id: String(b.id || newId('b')).replace(/[^\w\-]/g, '_'), stateId: ids.has(b.stateId) ? b.stateId : 'custom',
+      start: +b.start, end: +b.end, seed: (+b.seed >>> 0) || 1,
+      curve: Array.isArray(b.curve) && b.curve.length ? sortCurve(b.curve.map(p => P(clamp(+p.x || 0, 0, 1), clamp(+p.y || 0, 0, 1), p.shape === 'smooth' ? 'smooth' : 'linear'))) : [P(0, 0), P(1, 1)]
+    })).filter(b => isFinite(b.start) && isFinite(b.end) && b.end > b.start && b.start >= 0);
+    pr.seed = (+pr.seed >>> 0) || 1234; pr.avOffset = Math.round(+pr.avOffset || 0); pr.df = !!pr.df; pr.name = String(pr.name || 'Untitled').slice(0, 80);
+    if (!isFinite(tcToFrames(pr.startTC, pr.fps, pr.df))) pr.startTC = '00:00:00:00';
+    pr.stemNames = (Array.isArray(pr.stemNames) ? pr.stemNames : []).slice(0, 4).map(x => String(x || '')); while (pr.stemNames.length < 4) pr.stemNames.push('');
     App.project = pr; App.undo = []; App.redo = []; App.lastSnap = null; commit();
     if (o.loop) App.loop = Object.assign({ on: false, a: 0, b: 0 }, o.loop);
     syncTransportFields();
@@ -2124,9 +2242,10 @@ function initTransport() {
   $('startTC').addEventListener('change', e => { const pr = App.project; const n = tcToFrames(e.target.value, pr.fps, pr.df); if (isFinite(n)) pr.startTC = framesToTC(n, pr.fps, pr.df); else toast('Timecode must look like 01:00:00:00.', 'warn'); syncTransportFields(); drawTimeline(); updateClock(); });
   $('avOff').addEventListener('change', e => { App.project.avOffset = Math.round(+e.target.value || 0); Video.seek(App.pos); });
   $('projName').addEventListener('change', e => { App.project.name = e.target.value || 'Untitled'; });
-  $('tRender').addEventListener('click', () => Render.run());
+  $('tRender').addEventListener('click', () => Render.open());
+  $('renderStart').addEventListener('click', () => Render.run());
   $('tCSV').addEventListener('click', exportCSV);
-  $('renderCancel').addEventListener('click', () => { Render.cancelled = true; $('renderStatus').textContent = 'Cancelling…'; });
+  $('renderCancel').addEventListener('click', () => Render.cancel());
   $('renderClose').addEventListener('click', () => $('renderModal').classList.remove('show'));
   $('btnDemo').addEventListener('click', loadDemo);
   $('btnMedia').addEventListener('click', () => $('fileMedia').click());
@@ -2150,7 +2269,11 @@ function initTransport() {
   // keyboard
   window.addEventListener('keydown', e => {
     const tag = (e.target.tagName || '').toLowerCase();
+    if (e.key === 'Escape') { $('help').classList.remove('show'); closeLaneMenu(); if (!Render.running) $('renderModal').classList.remove('show'); return; }
+    if (document.querySelector('.modal.show')) return;
     if (tag === 'input' && !['range', 'checkbox'].includes(e.target.type) || tag === 'select' || tag === 'textarea') return;
+    if (tag === 'input' && e.target.type === 'range' && e.key.startsWith('Arrow')) return;
+    if (tag === 'button' && (e.key === 'Enter')) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? doRedo() : doUndo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); doRedo(); return; }
     if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -2161,7 +2284,6 @@ function initTransport() {
     else if (e.key === 'ArrowRight') { e.preventDefault(); frameStep(e.shiftKey ? 10 : 1); }
     else if (e.key === 'Home') Engine.seek(0);
     else if ((e.key === 'Delete' || e.key === 'Backspace') && App.sel.block) { e.preventDefault(); deleteSelectedBlock(); }
-    else if (e.key === 'Escape') { $('help').classList.remove('show'); }
   });
 }
 function toggleBypass() { App.bypass = !App.bypass; Engine.applyBypass(false); updateTransport(); updateClock(); }

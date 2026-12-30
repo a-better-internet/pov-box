@@ -50,7 +50,8 @@ test('AC-7 concussion parameters: instant attack, MX ducked, DX survives', () =>
   const a = POV.buildAutomation(demoProject(), 120), TI = POV.TI, k = 4001; // 20.005 s
   assert(a.tracks[TI['ring.level']][4000] > 0.05, 'ring at block start');
   assert(20 * Math.log10(a.tracks[TI['mx.gain']][k]) <= -30, 'mx gain');
-  assert(20 * Math.log10(a.tracks[TI['dx.gain']][k]) >= -6, 'dx gain');
+  const mk = POV.compMakeupDb(a.tracks[TI['dx.thr']][k], a.tracks[TI['dx.ratio']][k]);
+  assert(20 * Math.log10(a.tracks[TI['dx.gain']][k]) + mk >= -6, 'dx gain before compression');
   assert.strictEqual(a.tracks[TI['ring.level']][3999], 0, 'no ring before');
 });
 test('ring release decays after the block, never above cap', () => {
@@ -109,7 +110,7 @@ test('AC-19 CSV rows per frame with matching timecode', () => {
   const p = demoProject(), a = POV.buildAutomation(p, 10);
   const lines = POV.buildCSV(p, a, '29.97', true, 0).trim().split('\n');
   assert.strictEqual(lines[0], 'time_s,timecode,intensity,state,xfade_weight');
-  assert.strictEqual(lines.length, 1 + Math.floor(10 * 30000 / 1001) + 1);
+  assert.strictEqual(lines.length, 1 + Math.ceil(10 * 30000 / 1001));
   assert(lines[31].split(',')[1] === POV.framesToTC(30, '29.97', true));
 });
 test('AC-23 helmet radio: custom state JSON round trip', () => {
@@ -132,6 +133,35 @@ test('Time ingredient never exceeds 150 ms', () => {
 test('AC-2 demo stems are deterministic for a seed', () => {
   const a = POV.synthDemo(7, 6), b = POV.synthDemo(7, 6);
   for (const s of POV.STEMS) for (let c = 0; c < a.stems[s].length; c++) assert.deepStrictEqual(a.stems[s][c].slice(0, 48000 * 6), b.stems[s][c].slice(0, 48000 * 6));
+});
+test('overlaps: contained block fades in and back out; max two at once', () => {
+  const A = { start: 0, end: 60 }, B = { start: 20, end: 30 };
+  assert.strictEqual(POV.activeAt([A, B], 19.99).b, null);
+  near(POV.activeAt([A, B], 25).w, 1, 1e-9);
+  assert(POV.activeAt([A, B], 29.9).w < 0.2, 'fades back before B ends');
+  assert.strictEqual(POV.maxOverlap([A, B]), 2);
+  assert.strictEqual(POV.maxOverlap([A, B, { start: 25, end: 40 }]), 3);
+  assert.strictEqual(POV.maxOverlap([{ start: 0, end: 10 }, { start: 10, end: 20 }]), 1);
+});
+test('compressor makeup gain is compensated', () => {
+  near(POV.compMakeupDb(-30, 4), 13.5, 1e-9); near(POV.compMakeupDb(0, 1), 0, 1e-12);
+  const st = POV.normalizeState({ ingredients: { duck: { enabled: true, map: [{ x: 0, y: 1 }, { x: 1, y: 1 }], params: { dx: 0, thr: -30, ratio: 4 } } } });
+  near(20 * Math.log10(POV.deriveTracks(st, 1, 0)[POV.TI['dx.gain']]), -13.5, 1e-6);
+});
+test('Time delay is slew-limited (no 5 ms drop at an abrupt block end)', () => {
+  const a = POV.buildAutomation(demoProject(), 120), d = a.tracks[POV.TI['time.delay']];
+  for (let k = 1; k < a.M; k++) assert(Math.abs(d[k] - d[k - 1]) <= POV.TIME_SLEW * POV.STEP + 1e-7, 'step at ' + k);
+});
+test('32-bit float WAV header and data', () => {
+  const buf = POV.encodeWavFloat([new Float32Array([0.25, -1.5]), new Float32Array([0, 1])], 48000), dv = new DataView(buf);
+  assert.strictEqual(dv.getUint16(20, true), 3); assert.strictEqual(dv.getUint16(34, true), 32);
+  assert.strictEqual(dv.getFloat32(58, true), 0.25); assert.strictEqual(dv.getFloat32(62, true), 0); assert.strictEqual(dv.getFloat32(66, true), -1.5);
+});
+test('imported state fields are sanitised', () => {
+  const s = POV.normalizeState({ hue: '"><img src=x onerror=alert(1)>', name: 5, ingredients: { ring: { enabled: true, set: { pitch: 'abc', release: 1e9, evil: 1 } }, focus: { set: { target: '<b>' } } } });
+  assert.strictEqual(typeof s.hue, 'number'); assert.strictEqual(s.name, '5');
+  assert.strictEqual(s.ingredients.ring.set.pitch, 4000); assert.strictEqual(s.ingredients.ring.set.release, 30);
+  assert(!('evil' in s.ingredients.ring.set)); assert.strictEqual(s.ingredients.focus.set.target, 'dx');
 });
 console.log('\n' + (n - failed) + '/' + n + ' passed');
 process.exit(failed ? 1 : 0);

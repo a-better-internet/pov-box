@@ -47,9 +47,9 @@ Master → [live only] master vol → safety limiter → destination
 - **Muffle** (per stem): highpass 12 dB/oct, lowpass 24 dB/oct (2 cascaded biquads, Q = resonance), peaking "body" resonance (freq, gain, Q), high-shelf "slope" (hearing loss). HP+LP+peak makes walls, water, helmets and radios. Per stem so Focus can keep the target stem less muffled.
 - **Ring**: AudioWorklet; 2–3 seeded partials around `pitch` (2–12 kHz clamp), `width` = partial spread + band-limited noise, `wobble` = slow seeded AM/FM, own `release`. In the head: bypasses Time/Space.
 - **Body**: AudioWorklet with 3 outputs: **heart** (lub-dub thumps, sine bursts with pitch drop, phase accumulator so rate changes smoothly, seeded jitter), **breath** (shaped filtered noise, inhale/exhale), **texture** (pressure hum, seeded bubbles, hiss — for underwater/fainting). Rate and level are params mapped from intensity.
-- **Duck** (per stem): gain (per-stem depth in dB in the recipe, e.g. concussion: DX −4, MX −30, FX −12, AMB −18) + DynamicsCompressor (threshold/ratio mapped).
+- **Duck** (per stem): gain (per-stem depth in dB in the recipe, e.g. concussion: DX −3, MX −32, FX −14, AMB −22) + DynamicsCompressor (threshold/ratio mapped). The compressor's automatic makeup gain (spec: −0.6·thr·(1−1/ratio) dB) is subtracted in the stem gain, so Duck's dB values mean what they say.
 - **Focus** (per stem): recipe picks a target stem (default DX). Amount boosts target (+dB, presence peak ~2.5 kHz, reduces its muffle by `focusMuffleRelief`) and pushes others down. *Reason:* the brief calls dialogue survival essential; per-stem focus is the cheap, reliable version. "One sound" within a stem is out.
-- **Time** (world bus): modulated DelayNode, **max 150 ms** (user decision). Drift = seeded slow delay modulation (pitch wobble); slow-down = rising delay (pitch drops while it rises), returning to 0 as intensity falls. No stutter in v1. *Reason:* `playbackRate` would break picture sync; real time-stretch needs FFT work.
+- **Time** (world bus): modulated DelayNode, **max 150 ms** (user decision). Drift = seeded slow delay modulation (pitch wobble); slow-down = rising delay (pitch drops while it rises), returning to 0 as intensity falls. The delay is slew-limited to 0.2 s/s, so an abrupt block end glides back (≤ ~0.75 s) instead of jumping. No stutter in v1. *Reason:* `playbackRate` would break picture sync; real time-stretch needs FFT work.
 - **Space** (world bus): **two fixed ConvolverNodes** with seeded generated IRs — "room" (1.2 s) and "bloom" (6 s, dense, smeared, used for freeze/dream) — each with its own send; dry gain; M/S width (side gain → 0 = mono); L/R balance (one-ear option). Dream's reverse swells = a rising-sawtooth envelope on the bloom send (`swell`). *Reason (critique):* swapping a convolver's buffer during a crossfade clicks; two fixed IRs morph cleanly.
 - World bus is linear (delay, convolver, gains), so a stem rendered alone through the full graph is that stem's processed contribution; the 4 stems sum to the mix.
 - **Bypass**: 20 ms equal-power crossfade from wet buses to the dry path; layers muted. Live only.
@@ -62,7 +62,7 @@ Master → [live only] master vol → safety limiter → destination
 - Grid points are absolute scene times (k × 5 ms), so live and offline sample the identical values.
 
 ### D5 Crossfades between states
-Overlap of two adjacent blocks = crossfade region; weight w(t) = smoothstep over the overlap. Each block's own curve is evaluated; resulting parameter values are **morphed** `lerp(paramA, paramB, w)` in each parameter's perceptual domain; layer levels mix in gain. *Reason:* one universal chain (cheap, deterministic, no doubled reverbs/compressors), and "dive-in → underwater → surface-out" becomes a continuous move. Cost: no true audio crossfade of two different reverbs — accepted.
+Overlap of two adjacent blocks = crossfade region; weight w(t) = smoothstep over the overlap. A block inside another fades in and back out (≤ 1.5 s each way). At most **two** blocks may overlap at any time; edits that would make three are refused. Each block's own curve is evaluated; resulting parameter values are **morphed** `lerp(paramA, paramB, w)` in each parameter's perceptual domain; layer levels mix in gain. *Reason:* one universal chain (cheap, deterministic, no doubled reverbs/compressors), and "dive-in → underwater → surface-out" becomes a continuous move. Cost: no true audio crossfade of two different reverbs — accepted.
 
 ### D6 Video and timecode
 - Video `<video muted>`, element never drives time. Scene position `pos = startOffset + (ctx.currentTime − ctxStart)`; display target = `pos − outputLatency` (`ctx.outputLatency || baseLatency`).
@@ -79,7 +79,8 @@ Overlap of two adjacent blocks = crossfade region; weight w(t) = smoothstep over
 - `OfflineAudioContext(2, N, 48000)`, N = round(sceneLength × 48000), same graph builder, monitor limiter excluded.
 - **One pass per loaded stem** plus **one 8-channel pass for the 4 layers**; the mix is computed in JS as the sum of stems + layers (the per-stem graph and world bus are linear across stems, so this equals a joint render, and AC-14 holds by construction). Each result is encoded to WAV as soon as it is ready. Progress bar, cancel button.
 - WAV writer (pure): RIFF, 48 kHz stereo, **24-bit PCM default** (TPDF dither off — float source already), 32-bit float option. Peak per file reported; >0 dBFS flagged amber (24-bit clips).
-- Downloads: a list of per-file links (no zip: it would double peak memory). Names: `<project>_<part>.wav`.
+- Downloads: a list of per-file links (no zip: it would double peak memory). Names: `<project>_<part>.wav`. The render dialog offers **per-stem** (default on) or a single processed-scene pass, and 24-bit PCM (default) or 32-bit float.
+- Stems start `COMP_LAT` (288 samples, measured) into the buffer, so the compressor look-ahead does not delay stems against picture; live, the bypass path is delayed by the same amount.
 - CSV: `time_s,timecode,intensity,state,xfade_weight`, one row per video frame; in crossfades `intensity` = w-weighted blend, `state` = "A>B".
 
 ### D9 Safety (non-negotiable)
@@ -142,3 +143,11 @@ Sections per `CLAUDE.md`. Pure functions (curves, maps, morph, sampler, timecode
 - Mix = Σ stems + layers in JS (saves passes and memory); no zip; per-file downloads.
 - Seek cooldown and manual A/V offset for sync; WebM test video.
 - Vague ACs (7, 9, 12, 15, 17, 20, 24) made measurable or marked as listening checks.
+
+## 7. Build status (v1, 2026-12-30)
+Built as `index.html` (single file, ~2.3k lines). Tests: `node tests/unit.test.js` (24 checks), `node tests/e2e.js` (Playwright, file://). Measured in this container (4 vCPU, headless Chromium):
+- AC-2 demo ≈ 3–4 s; AC-12 2:00 WebM @ 25 fps: median drift 0.12 fr, max 0.72 fr, 1 seek (initial lock); AC-13/14/16/19/24 pass; AC-17 ≈ 95–110 s for the 2:00 demo with per-stem export (just under real time here; single-pass "scene" export is ~3× faster).
+- Listening checks still open: AC-7 "convincing" concussion, AC-20 audible differences between states.
+
+Reviewer findings fixed: layers kept sounding after pause; compressor makeup gain and 6 ms look-ahead; media loading trimmed blocks; contained/triple overlaps; loop set during playback; HTML injection via imported JSON; hidden-tab loop catch-up; Time delay jump at block end; library states lost on project open; stacked video-frame callbacks; keyboard in sliders/modals; AudioContext init race; 32-bit float option; stem lane reassignment (click a lane label); 24 px zoom buttons; CSV row count.
+Known limits: Chromium only verified; render cancel takes effect at the next 5 s checkpoint; a stem shorter than the scene simply ends; DynamicsCompressor still behaves level-dependently (a compressor worklet would make it exact — reviewer's suggested alternative).
