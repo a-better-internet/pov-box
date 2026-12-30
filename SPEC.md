@@ -147,7 +147,7 @@ Sections per `CLAUDE.md`. Pure functions (curves, maps, morph, sampler, timecode
 ## 7. Build status (v1, 2026-12-30)
 Built as `index.html` (single file, ~2.3k lines). Tests: `node tests/unit.test.js` (24 checks), `node tests/e2e.js` (Playwright, file://). Measured in this container (4 vCPU, headless Chromium):
 - AC-2 demo ≈ 3–4 s; AC-12 2:00 WebM @ 25 fps: median drift 0.12 fr, max 0.72 fr, 1 seek (initial lock); AC-13/14/16/19/24 pass; AC-17 ≈ 95–110 s for the 2:00 demo with per-stem export (just under real time here; single-pass "scene" export is ~3× faster).
-- Listening checks still open: AC-7 "convincing" concussion, AC-20 audible differences between states.
+- Listening checks: AC-7 concussion and the underwater → fainting crossfade **signed off by the user (2026-12-30)**. Still open: AC-20 audible differences between all states.
 
 Reviewer findings fixed: layers kept sounding after pause; compressor makeup gain and 6 ms look-ahead; media loading trimmed blocks; contained/triple overlaps; loop set during playback; HTML injection via imported JSON; hidden-tab loop catch-up; Time delay jump at block end; library states lost on project open; stacked video-frame callbacks; keyboard in sliders/modals; AudioContext init race; 32-bit float option; stem lane reassignment (click a lane label); 24 px zoom buttons; CSV row count.
 Known limits: Chromium only verified; render cancel takes effect at the next 5 s checkpoint; a stem shorter than the scene simply ends; DynamicsCompressor still behaves level-dependently (a compressor worklet would make it exact — reviewer's suggested alternative).
